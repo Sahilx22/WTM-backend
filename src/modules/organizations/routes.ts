@@ -3,6 +3,7 @@ import { db } from '../../db/index.js'
 import { hashPassword } from '../../auth/passwords.js'
 import { requireSuperAdmin } from '../../auth/middleware.js'
 import { recordAuditLog } from '../../lib/auditLog.js'
+import { computeState, invalidateSubscription } from '../../lib/subscription.js'
 import { createOrganizationSchema, updateOrganizationSchema } from './schemas.js'
 
 export const organizationsRouter = Router()
@@ -14,8 +15,23 @@ export const organizationsRouter = Router()
 // reports) — blocking them with a super-admin check they were never meant
 // to have.
 organizationsRouter.get('/organizations', requireSuperAdmin, async (_req, res) => {
-  const organizations = await db.selectFrom('organizations').selectAll().orderBy('created_at', 'desc').execute()
+  const rows = await db
+    .selectFrom('organizations')
+    .leftJoin('plans', 'plans.id', 'organizations.plan_id')
+    .selectAll('organizations')
+    .select(['plans.name as plan_name', 'plans.is_trial as plan_is_trial'])
+    .orderBy('organizations.created_at', 'desc')
+    .execute()
+  const organizations = rows.map((o) => ({
+    ...o,
+    subscription_state: computeState(o.subscription_ends_at ? new Date(o.subscription_ends_at) : null, o.plan_is_trial === true)
+  }))
   res.json({ organizations })
+})
+
+organizationsRouter.get('/plans', requireSuperAdmin, async (_req, res) => {
+  const plans = await db.selectFrom('plans').selectAll().orderBy('sort_order', 'asc').execute()
+  res.json({ plans })
 })
 
 organizationsRouter.get('/organizations/:id', requireSuperAdmin, async (req, res) => {
@@ -102,9 +118,23 @@ organizationsRouter.put('/organizations/:id', requireSuperAdmin, async (req, res
     return
   }
 
+  const update = { ...parsed.data }
+  // A newly assigned plan brings its own limits, unless they're overridden in
+  // the same request.
+  if (update.plan_id) {
+    const plan = await db.selectFrom('plans').selectAll().where('id', '=', update.plan_id).executeTakeFirst()
+    if (!plan) {
+      res.status(400).json({ error: 'Unknown plan.' })
+      return
+    }
+    if (update.max_users === undefined) update.max_users = plan.max_users
+    if (update.max_delegates === undefined) update.max_delegates = plan.max_delegates
+    if (update.max_sessions === undefined) update.max_sessions = plan.max_sessions
+  }
+
   const organization = await db
     .updateTable('organizations')
-    .set({ ...parsed.data, updated_at: new Date() })
+    .set({ ...update, updated_at: new Date() })
     .where('id', '=', id)
     .returningAll()
     .executeTakeFirst()
@@ -119,9 +149,10 @@ organizationsRouter.put('/organizations/:id', requireSuperAdmin, async (req, res
     action: 'organization_updated',
     entityType: 'organization',
     entityId: id,
-    metadata: parsed.data,
+    metadata: update,
     ipAddress: req.ip
   })
 
+  await invalidateSubscription(id)
   res.json({ organization })
 })

@@ -89,11 +89,35 @@ export interface PendingTaskSummary {
   neverCompletes: boolean
 }
 
+// How often a person's pending-task overview goes out depends on how many
+// tasks they still have pending — the job itself still fires every day at
+// daily_overview_time, and each recipient is checked against this rule:
+//   fewer than 5 pending  → once a week (Sunday)
+//   5 to 20 pending       → twice a week (Wednesday and Sunday)
+//   more than 20 pending  → every alternate day
+// Only "pending" tasks count — tasks waiting for review are left out, since
+// the employee has already done their part on those.
+const SUNDAY = 0
+const WEDNESDAY = 3
+const SATURDAY = 6
+
+export function isPendingOverviewDue(pendingCount: number, date: Date): boolean {
+  if (pendingCount <= 0) return false
+  const day = date.getDay()
+  if (pendingCount < 5) return day === SUNDAY
+  if (pendingCount <= 20) return day === SUNDAY || day === WEDNESDAY
+  // Alternate days: a calendar-day counter's parity, so it keeps alternating
+  // across week and month boundaries instead of resetting every week.
+  const dayIndex = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000)
+  return dayIndex % 2 === 0
+}
+
 // The pending tasks are listed by name (not just counted) so the recipient
-// can see exactly which tasks are still open; completed and in-review stay
-// as plain counts.
-export function buildDailyOverviewText(completed: number, pendingTasks: PendingTaskSummary[], needsReview: number): string {
-  const lines = ['📋 *Your task overview for today*', `✅ Completed: ${completed}`, `🕓 Pending: ${pendingTasks.length}`]
+// can see exactly which tasks are still open. Completed and in-review tasks
+// are not part of this message — completed ones go out once a week in the
+// Saturday summary instead (buildWeeklyCompletedText).
+export function buildPendingOverviewText(pendingTasks: PendingTaskSummary[]): string {
+  const lines = [`📋 *Your pending tasks* (${pendingTasks.length})`]
 
   pendingTasks.slice(0, MAX_PENDING_NAMES_LISTED).forEach((task, i) => {
     lines.push(`   ${i + 1}. ${task.name}${task.neverCompletes ? ' (recurring)' : ''}`)
@@ -102,7 +126,16 @@ export function buildDailyOverviewText(completed: number, pendingTasks: PendingT
     lines.push(`   …and ${pendingTasks.length - MAX_PENDING_NAMES_LISTED} more`)
   }
 
-  lines.push(`🔎 In review: ${needsReview}`)
+  return lines.join('\n')
+}
+
+export function buildWeeklyCompletedText(completedNames: string[]): string {
+  const lines = [`✅ *Tasks you completed this week* (${completedNames.length})`]
+  completedNames.slice(0, MAX_PENDING_NAMES_LISTED).forEach((name, i) => lines.push(`   ${i + 1}. ${name}`))
+  if (completedNames.length > MAX_PENDING_NAMES_LISTED) {
+    lines.push(`   …and ${completedNames.length - MAX_PENDING_NAMES_LISTED} more`)
+  }
+  lines.push('', 'Great work 👏')
   return lines.join('\n')
 }
 
@@ -125,32 +158,60 @@ async function sendDailyOverview(organizationId: number): Promise<void> {
     return
   }
 
-  // Eligibility: anyone with at least one currently-active (not yet
-  // completed) task in this organization gets their personal summary.
-  const activeRecipients = await db
+  const today = new Date()
+
+  // 1) Pending-task overview — only for people who still have pending work,
+  //    and only on the days their pending count calls for.
+  const pendingRows = await db
     .selectFrom('tasks')
-    .select('recipient_jid')
-    .distinct()
-    .where('status', 'in', ['pending', 'needs_review'])
+    .select(['recipient_jid', 'name', 'never_completes'])
+    .where('status', '=', 'pending')
     .where('organization_id', '=', organizationId)
+    .orderBy('created_at', 'asc')
     .execute()
 
-  for (const { recipient_jid } of activeRecipients) {
-    try {
-      const rows = await db
-        .selectFrom('tasks')
-        .select(['name', 'status', 'never_completes'])
-        .where('recipient_jid', '=', recipient_jid)
-        .where('organization_id', '=', organizationId)
-        .orderBy('created_at', 'asc')
-        .execute()
-      const completed = rows.filter((r) => r.status === 'completed').length
-      const pendingTasks = rows.filter((r) => r.status === 'pending').map((r) => ({ name: r.name, neverCompletes: r.never_completes }))
-      const needsReview = rows.filter((r) => r.status === 'needs_review').length
+  const pendingByRecipient = new Map<string, PendingTaskSummary[]>()
+  for (const row of pendingRows) {
+    const arr = pendingByRecipient.get(row.recipient_jid) ?? []
+    arr.push({ name: row.name, neverCompletes: row.never_completes })
+    pendingByRecipient.set(row.recipient_jid, arr)
+  }
 
-      await sock.sendMessage(recipient_jid, { text: buildDailyOverviewText(completed, pendingTasks, needsReview) })
+  for (const [recipientJid, pendingTasks] of pendingByRecipient) {
+    if (!isPendingOverviewDue(pendingTasks.length, today)) continue
+    try {
+      await sock.sendMessage(recipientJid, { text: buildPendingOverviewText(pendingTasks) })
     } catch (err) {
-      logger.warn({ err, organizationId, recipient_jid }, 'failed to send daily overview')
+      logger.warn({ err, organizationId, recipient_jid: recipientJid }, 'failed to send pending overview')
+    }
+  }
+
+  // 2) Saturday only: one summary of the tasks each person completed this
+  //    week (Monday to today). Completed tasks never appear in the overview
+  //    above, so this is the only place they're reported back to the person.
+  if (today.getDay() === SATURDAY) {
+    const completedRows = await db
+      .selectFrom('tasks')
+      .select(['recipient_jid', 'name'])
+      .where('status', '=', 'completed')
+      .where('completed_at', '>=', startOfWeek(today))
+      .where('organization_id', '=', organizationId)
+      .orderBy('completed_at', 'asc')
+      .execute()
+
+    const completedByRecipient = new Map<string, string[]>()
+    for (const row of completedRows) {
+      const arr = completedByRecipient.get(row.recipient_jid) ?? []
+      arr.push(row.name)
+      completedByRecipient.set(row.recipient_jid, arr)
+    }
+
+    for (const [recipientJid, names] of completedByRecipient) {
+      try {
+        await sock.sendMessage(recipientJid, { text: buildWeeklyCompletedText(names) })
+      } catch (err) {
+        logger.warn({ err, organizationId, recipient_jid: recipientJid }, 'failed to send weekly completed summary')
+      }
     }
   }
 

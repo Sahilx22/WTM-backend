@@ -5,7 +5,7 @@ import {
   createSession,
   deleteSession,
   getMaxSessions,
-  getPrimarySocketForOrganization,
+  isPrimaryConnected,
   listSessionsForOrganization,
   maskPhoneNumber,
   requestConnect,
@@ -183,5 +183,5 @@ connectionRouter.delete('/connection/sessions/:id', async (req, res) => {
 // go through). A super admin (no organization) has none of its own.
 connectionRouter.get('/connection/primary-status', (req, res) => {
   const organizationId = req.user?.organizationId
-  res.json({ connected: organizationId ? getPrimarySocketForOrganization(organizationId) !== null : false })
+  res.json({ connected: organizationId ? isPrimaryConnected(organizationId) : false })
 })

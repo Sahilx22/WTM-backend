@@ -37,6 +37,65 @@ export interface OrganizationsTable {
   max_sessions: Generated<number>
   created_at: Generated<Date>
   updated_at: Generated<Date>
+  // Subscription (migration 050, see lib/subscription.ts). plan_id null +
+  // subscription_ends_at null = a legacy / manually managed organization
+  // with no expiry and no user/delegate caps.
+  plan_id: string | null
+  subscription_ends_at: Date | null
+  trial_started_at: Date | null
+  // Copied from the plan when one is assigned; null = unlimited.
+  max_users: number | null
+  max_delegates: number | null
+  signup_source: string | null
+  signup_email: string | null
+  signup_phone: string | null
+}
+
+export interface PlansTable {
+  id: string
+  name: string
+  max_users: number | null
+  max_delegates: number | null
+  max_sessions: Generated<number>
+  price_inr_monthly: number | null
+  is_trial: Generated<boolean>
+  duration_days: number | null
+  sort_order: Generated<number>
+  created_at: Generated<Date>
+}
+
+export interface PasswordResetOtpsTable {
+  id: Generated<number>
+  user_id: number
+  code_hash: string
+  expires_at: Date
+  attempts: Generated<number>
+  consumed_at: Date | null
+  request_ip: string | null
+  created_at: Generated<Date>
+}
+
+export type LeadSource = 'contact_form' | 'trial_signup'
+export type LeadStatus = 'new' | 'contacted' | 'converted' | 'closed'
+
+export interface LeadsTable {
+  id: Generated<number>
+  source: LeadSource
+  status: Generated<LeadStatus>
+  name: string
+  business: string
+  email: string
+  phone: string
+  team_size: string | null
+  message: string | null
+  topic: string | null
+  plan: string | null
+  billing: string | null
+  organization_id: number | null
+  notes: string | null
+  ip_address: string | null
+  created_at: Generated<Date>
+  updated_at: Generated<Date>
 }
 
 export interface WhatsappSessionsTable {
@@ -72,6 +131,9 @@ export interface UsersTable {
   // access to (see the Chat feature) — everyone else created before this
   // was added, and every org's original admin login, defaults to 'admin'.
   role: Generated<UserRole>
+  // Sign-in alternative to username, and where password-reset codes go
+  // (migration 050). Set for self-serve signups; optional otherwise.
+  email: Generated<string | null>
 }
 
 export interface SessionTable {
@@ -499,6 +561,9 @@ export interface ReportSubmissionsTable {
 
 export interface Database {
   organizations: OrganizationsTable
+  plans: PlansTable
+  password_reset_otps: PasswordResetOtpsTable
+  leads: LeadsTable
   users: UsersTable
   session: SessionTable
   whatsapp_connection: WhatsappConnectionTable
@@ -528,6 +593,7 @@ export interface Database {
 }
 
 export type Organization = Selectable<OrganizationsTable>
+export type Plan = Selectable<PlansTable>
 export type NewOrganization = Insertable<OrganizationsTable>
 export type OrganizationUpdate = Updateable<OrganizationsTable>
 

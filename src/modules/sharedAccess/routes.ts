@@ -5,6 +5,7 @@ import { hashPassword } from '../../auth/passwords.js'
 import { normalizePhoneDigits, isValidPhoneDigits } from '../../lib/phone.js'
 import { recordAuditLog } from '../../lib/auditLog.js'
 import { createEmployeeSchema, createGrantSchema } from './schemas.js'
+import { assertCanAddDelegate, PlanLimitError } from '../../lib/subscription.js'
 
 // Applied per-route below rather than as a router-wide `.use()`, matching
 // organizationsRouter's convention: this router is mounted at the API root
@@ -69,6 +70,16 @@ sharedAccessRouter.post('/shared-access/employees', requireOrgAdmin, async (req,
   }
 
   const { username, password, display_name } = parsed.data
+
+  try {
+    await assertCanAddDelegate(req.user!.organizationId!)
+  } catch (err) {
+    if (err instanceof PlanLimitError) {
+      res.status(403).json({ error: err.message, code: 'plan_limit' })
+      return
+    }
+    throw err
+  }
 
   // Usernames are unique across the whole table (migration 001), not per
   // organization — same check organizationsRouter uses when creating an

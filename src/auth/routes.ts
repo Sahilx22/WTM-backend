@@ -1,6 +1,10 @@
 import { Router } from 'express'
+import { sql } from 'kysely'
 import { z } from 'zod'
 import { db } from '../db/index.js'
+import { env } from '../config/env.js'
+import { loadSubscription } from '../lib/subscription.js'
+import { formatEmailDate } from '../emails/templates.js'
 import { verifyPassword } from './passwords.js'
 import { signToken } from './jwt.js'
 import { recordAuditLog } from '../lib/auditLog.js'
@@ -10,7 +14,8 @@ import { requireAuth } from './middleware.js'
 export const authRouter = Router()
 
 const loginSchema = z.object({
-  username: z.string().min(1).max(64),
+  // A username or, for accounts that have one, the email address.
+  username: z.string().trim().min(1).max(254),
   password: z.string().min(1).max(200)
 })
 
@@ -26,7 +31,7 @@ authRouter.post('/auth/login', authRateLimit, async (req, res) => {
   const user = await db
     .selectFrom('users')
     .selectAll()
-    .where('username', '=', username)
+    .where((eb) => eb.or([eb('username', '=', username), eb(sql`lower(email)`, '=', username.toLowerCase())]))
     .where('is_active', '=', true)
     .executeTakeFirst()
 
@@ -50,6 +55,21 @@ authRouter.post('/auth/login', authRateLimit, async (req, res) => {
     })
     res.status(401).json({ error: genericError })
     return
+  }
+
+  // Past the post-expiry grace period: the password was right, but the
+  // organization's subscription has ended (see lib/subscription.ts).
+  if (user.organization_id && !user.is_super_admin) {
+    const subscription = await loadSubscription(user.organization_id)
+    if (subscription?.state === 'locked') {
+      const ended = subscription.endsAt ? ` on ${formatEmailDate(subscription.endsAt)}` : ''
+      await recordAuditLog({ userId: user.id, action: 'login_blocked_subscription', entityType: 'user', entityId: user.id, ipAddress: req.ip })
+      res.status(403).json({
+        error: `Your TaskChat ${subscription.isTrial ? 'free trial' : 'plan'} ended${ended}. Contact ${env.SUPPORT_EMAIL} or WhatsApp ${env.SUPPORT_WHATSAPP} to choose a plan — your data is safe and will be there when you're back.`,
+        code: 'subscription_locked'
+      })
+      return
+    }
   }
 
   await db.updateTable('users').set({ last_login_at: new Date() }).where('id', '=', user.id).execute()
