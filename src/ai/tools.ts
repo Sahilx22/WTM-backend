@@ -11,6 +11,7 @@ import { insertTask, linkTaskMessage, resolveContactId } from '../whatsapp/taskE
 import { handleReportCommand } from '../whatsapp/commandEngine.js'
 import type { FunctionTool } from './openai.js'
 import type { TaskPriority, TaskStatus, TaskUpdate } from '../db/schema.js'
+import { PlanLimitError } from '../lib/subscription.js'
 
 // Everything a tool call is allowed to touch. `mode` and `access` decide
 // which tools are offered at all (see allowedToolNames): the admin's own
@@ -867,7 +868,7 @@ export async function executeTool(ctx: AiContext, name: string, rawArguments: st
     const text = JSON.stringify(result)
     return text.length > MAX_TOOL_OUTPUT_CHARS ? `${text.slice(0, MAX_TOOL_OUTPUT_CHARS)}…(truncated — narrow the filters)` : text
   } catch (err) {
-    if (err instanceof ToolError) return JSON.stringify({ error: err.message })
+    if (err instanceof ToolError || err instanceof PlanLimitError) return JSON.stringify({ error: err.message })
     logger.error({ err, tool: name }, 'AI tool failed')
     return JSON.stringify({ error: 'Internal error while running this tool.' })
   }

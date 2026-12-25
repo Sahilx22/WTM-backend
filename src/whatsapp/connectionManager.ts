@@ -33,6 +33,8 @@ import { persistChatMessage } from './chatMessages.js'
 import { handleRecurringReminderMessage } from './recurringReminderEngine.js'
 import { handleReportSubmissionMessage } from './reportSubmissionEngine.js'
 import { handleAiMessage, isAiRequest } from './aiEngine.js'
+import { isOrganizationOperational } from '../lib/subscription.js'
+import { notifyAutomationPaused } from './subscriptionNotice.js'
 import type { ConnectionStatus, WhatsappSession } from '../db/schema.js'
 
 // Handed to Baileys itself only — its internals log constantly at info/warn
@@ -142,7 +144,23 @@ export function getSocketForSession(sessionId: number): WASocket | null {
 // this replaced, which scanned every organization's runtimes and could
 // route one org's outgoing message through a completely different org's
 // WhatsApp number).
+// Every send path (task reminders, campaigns, scheduled/recurring messages,
+// digests, auto-reports, report reminders, portal sends) gets its socket from
+// this function or getConnectedSocketForSession below, and each already
+// defers/retries when there's no socket. So returning null while an
+// organization's trial/plan has ended (lib/subscription.ts) pauses all of its
+// outgoing automation, and it resumes on its own once a plan is active again.
+// For "is WhatsApp connected?" displays use isPrimaryConnected() instead.
 export function getPrimarySocketForOrganization(organizationId: number): WASocket | null {
+  if (!isOrganizationOperational(organizationId)) return null
+  return findPrimaryConnectedSocket(organizationId)
+}
+
+export function isPrimaryConnected(organizationId: number): boolean {
+  return findPrimaryConnectedSocket(organizationId) !== null
+}
+
+function findPrimaryConnectedSocket(organizationId: number): WASocket | null {
   for (const r of runtimes.values()) {
     if (r.snapshot.organizationId === organizationId && r.snapshot.isPrimary && r.snapshot.status === 'connected' && r.sock) {
       return r.sock
@@ -170,6 +188,7 @@ export function getConnectedSessionsForOrganization(organizationId: number): Ses
 // where a send must go out through exactly the number the admin picked
 // (campaigns), with no silent fallback to a different session.
 export function getConnectedSocketForSession(sessionId: number, organizationId: number): WASocket | null {
+  if (!isOrganizationOperational(organizationId)) return null
   const r = runtimes.get(sessionId)
   if (!r || r.snapshot.organizationId !== organizationId || r.snapshot.status !== 'connected' || !r.sock) return null
   return r.sock
@@ -450,6 +469,21 @@ export async function startConnection(sessionId: number): Promise<void> {
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return
       for (const m of messages) {
+        // Trial/plan ended: keep the chat history, but run no automation
+        // (tasks, commands, @ai, #sced, #report) — just tell the admin why.
+        if (!isOrganizationOperational(runtime.snapshot.organizationId)) {
+          try {
+            await notifyAutomationPaused(sock, m, runtime.snapshot.organizationId, runtime.snapshot.waJid)
+          } catch (err) {
+            logger.warn({ err, key: m.key }, 'failed sending automation-paused notice')
+          }
+          try {
+            await persistChatMessage(sock, m, runtime.snapshot.organizationId)
+          } catch (err) {
+            logger.warn({ err, key: m.key }, 'failed persisting chat message')
+          }
+          continue
+        }
         // An "@ai" message is handled only by the assistant (in the
         // background — see handleAiMessage), never also as a #task, #sced
         // or command, so one message can't create something twice.

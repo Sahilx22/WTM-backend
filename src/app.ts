@@ -24,6 +24,10 @@ import { chatRouter } from './modules/chat/routes.js'
 import { recurringRemindersRouter } from './modules/recurringReminders/routes.js'
 import { reportTrackerRouter } from './modules/reportTracker/routes.js'
 import { aiRouter } from './modules/ai/routes.js'
+import { publicRouter } from './modules/signup/routes.js'
+import { subscriptionRouter } from './modules/subscription/routes.js'
+import { leadsRouter } from './modules/leads/routes.js'
+import { passwordResetRouter } from './auth/passwordReset.js'
 import { notFound, errorHandler } from './middleware/errorHandler.js'
 import { writeRateLimit } from './middleware/writeRateLimit.js'
 
@@ -43,6 +47,13 @@ app.use(
     contentSecurityPolicy: false
   })
 )
+
+// Marketing-site endpoints (self-serve signup, contact form) — mounted before the portal's
+// single-origin CORS policy below, with their own allow-list.
+const publicSiteOrigins = env.PUBLIC_SITE_ORIGINS.split(',')
+  .map((o) => o.trim())
+  .filter(Boolean)
+app.use('/api/public', cors({ origin: publicSiteOrigins, methods: ['POST'] }), express.json({ limit: '20kb' }), publicRouter)
 
 app.use(cors({ origin: env.FRONTEND_ORIGIN }))
 
@@ -71,6 +82,7 @@ app.get('/api/health', (_req, res) => {
 const apiRouter = express.Router()
 
 apiRouter.use(authRouter)
+apiRouter.use(passwordResetRouter)
 
 apiRouter.use(requireAuth)
 apiRouter.use(writeRateLimit)
@@ -100,6 +112,8 @@ apiRouter.use(chatRouter)
 apiRouter.use(recurringRemindersRouter)
 apiRouter.use(reportTrackerRouter)
 apiRouter.use(aiRouter)
+apiRouter.use(subscriptionRouter)
+apiRouter.use(leadsRouter)
 
 app.use('/api', apiRouter)
 

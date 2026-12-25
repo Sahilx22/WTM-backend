@@ -9,7 +9,7 @@ import { runAssistant, type ConversationTurn } from '../../ai/assistant.js'
 import { AiQuotaError } from '../../ai/openai.js'
 import { takeAiRateLimitSlot } from '../../ai/rateLimit.js'
 import type { AiContext } from '../../ai/tools.js'
-import { getPrimarySnapshotForOrganization, getPrimarySocketForOrganization } from '../../whatsapp/connectionManager.js'
+import { getPrimarySnapshotForOrganization, getPrimarySocketForOrganization, isPrimaryConnected } from '../../whatsapp/connectionManager.js'
 
 // The portal's AI Assistant page — the same assistant as WhatsApp "@ai"
 // (src/ai/), talked to directly. Admin-only: the assistant reads every task
@@ -35,7 +35,7 @@ aiRouter.get('/ai/status', requireOrgAdmin, (req, res) => {
   const organizationId = req.user!.organizationId!
   res.json({
     configured: Boolean(env.OPENAI_API_KEY),
-    whatsappConnected: getPrimarySocketForOrganization(organizationId) !== null,
+    whatsappConnected: isPrimaryConnected(organizationId),
     requestsPerHour: env.AI_MAX_REQUESTS_PER_HOUR
   })
 })

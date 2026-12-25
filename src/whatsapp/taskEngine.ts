@@ -6,6 +6,7 @@ import { parseTaskMessage, isThumbsUp, isDoneReply } from './taskParser.js'
 import { scheduleNextReminder } from '../queue/taskReminders.js'
 import { recordAuditLog } from '../lib/auditLog.js'
 import { completeTask, markNeedsReview } from '../lib/taskCompletion.js'
+import { assertCanAssignTask, PlanLimitError, taskAssigneeIdentity } from '../lib/subscription.js'
 import type { TaskPriority } from '../db/schema.js'
 
 const logger = pino({ level: isProduction ? 'error' : 'warn' })
@@ -94,6 +95,9 @@ export async function insertTask(
   originalMessageIds: string[],
   audit: { action: string; metadata?: Record<string, unknown> }
 ): Promise<number> {
+  // Plan's team-member cap — throws PlanLimitError for a new person beyond it.
+  await assertCanAssignTask(input.organizationId, taskAssigneeIdentity(input.contactId, input.assignedJid, input.recipientJid))
+
   const created = await db
     .insertInto('tasks')
     .values({
@@ -184,24 +188,33 @@ async function createTasksFromPhoneMessage(
       : [{ contactId: await resolveContactId(sock, recipientJid, organizationId), assignedJid: null as string | null }]
 
   for (const assignee of assignees) {
-    const taskId = await insertTask(
-      {
-        recipientJid,
-        contactId: assignee.contactId,
-        assignedJid: assignee.assignedJid,
-        name: parsed.name,
-        category: parsed.category,
-        priority: parsed.priority,
-        timesPerDay: parsed.timesPerDay,
-        intervalDays: parsed.intervalDays,
-        targetDate: parsed.targetDate,
-        neverCompletes: parsed.neverCompletes,
-        sessionId,
-        organizationId
-      },
-      [originalMessageId],
-      { action: 'task_created_from_whatsapp' }
-    )
+    let taskId: number
+    try {
+      taskId = await insertTask(
+        {
+          recipientJid,
+          contactId: assignee.contactId,
+          assignedJid: assignee.assignedJid,
+          name: parsed.name,
+          category: parsed.category,
+          priority: parsed.priority,
+          timesPerDay: parsed.timesPerDay,
+          intervalDays: parsed.intervalDays,
+          targetDate: parsed.targetDate,
+          neverCompletes: parsed.neverCompletes,
+          sessionId,
+          organizationId
+        },
+        [originalMessageId],
+        { action: 'task_created_from_whatsapp' }
+      )
+    } catch (err) {
+      if (!(err instanceof PlanLimitError)) throw err
+      // Tell the admin privately (their own chat), never in the employee's chat.
+      const ownJid = sock.user?.id
+      if (ownJid) await sock.sendMessage(ownJid, { text: `⚠️ Task not created: "${parsed.name}"\n${err.message}` })
+      return
+    }
 
     logger.info(
       { taskId, name: parsed.name, recipientJid, sessionId, assignedJid: assignee.assignedJid },
